@@ -101,6 +101,15 @@ dbLoadRecords("$(ADCORE)/db/NDStats.template",     "P=$(SYS),R={$(DEV)}$(T14):,P
 NDTimeSeriesConfigure("$(PORT)_STATS14_TS", $(QSIZE), 0, "$(PORT)_STATS14", 1, 23)
 dbLoadRecords("$(ADCORE)/db/NDTimeSeries.template",  "P=$(SYS),R={$(DEV)}$(T14):TS:, PORT=$(PORT)_STATS14_TS,ADDR=0,TIMEOUT=1,NDARRAY_PORT=$(PORT)_STATS14,NDARRAY_ADDR=1,NCHANS=$(TSPOINTS),ENABLED=1")
 
+# Gated capture for step scans while acquisition keeps running (ophyd-async ContAcqQuadEM in nslsii).
+# CB1 reads the all-channels block (address 14) and passes a block downstream only when
+# triggered. CB1:Stats1 then holds the mean of each channel of that block in ProfileAverageX,
+# which needs ComputeCentroid and ComputeProfiles; the client enables both.
+# maxBuffers (6th argument) must exceed PreCount, or ADCore rejects PreCount=0 and keeps 100.
+NDCircularBuffConfigure("$(PORT)_CB1", $(QSIZE), 0, "$(PORT)", 14, $(QSIZE), 0)
+dbLoadRecords("$(ADCORE)/db/NDCircularBuff.template", "P=$(SYS),R={$(DEV)}CB1:,PORT=$(PORT)_CB1,ADDR=0,TIMEOUT=1,NDARRAY_PORT=$(PORT),NDARRAY_ADDR=14,PRECOUNT=0,POSTCOUNT=1")
+NDStatsConfigure("$(PORT)_CB1_STATS1", $(QSIZE), 0, "$(PORT)_CB1", 0, 0, 0)
+dbLoadRecords("$(ADCORE)/db/NDStats.template", "P=$(SYS),R={$(DEV)}CB1:Stats1:,PORT=$(PORT)_CB1_STATS1,ADDR=0,TIMEOUT=1,NDARRAY_PORT=$(PORT)_CB1,NDARRAY_ADDR=0,HIST_SIZE=256,XSIZE=14,YSIZE=$(RING_SIZE),NCHANS=$(TSPOINTS),ENABLED=1")
 
 
 # Create a netCDF file saving plugin.
