@@ -89,6 +89,8 @@ drvNSLS2_VEM::drvNSLS2_VEM(const char *portName, const char *QEPortName, int rin
                driverName, functionName, status, pasynUserMeter_->errorMessage);
         return;
     }
+    // The read thread drains the binary stream from the start, and binary data has no terminator.
+    pasynOctetSyncIO->setInputEos(pasynUserMeter_, "", 0);
     
     acquiring_ = 0;
     readingActive_ = 0;
@@ -209,8 +211,10 @@ inline void swapSingle(char *in)
 }
 
 
-/** Read thread to read the data from the electrometer when it is in continuous acquire mode.
-  * Reads the data, computes the sums and positions, and does callbacks.
+/** Read thread to read the binary data stream from the electrometer.
+  * While acquiring, reads the data, computes the sums and positions, and does callbacks.
+  * While stopped, reads and discards the data: the electrometer keeps streaming, and data
+  * left unread would be buffered and returned as the first samples of the next acquisition.
   */
 
 void drvNSLS2_VEM::readThread(void)
@@ -221,6 +225,7 @@ void drvNSLS2_VEM::readThread(void)
     int readFormat;
     int eomReason;
     int triggerMode;
+    int startRequested;
     int nextExpectedEdge=0;
     int numTrigStarts=0;
     int numTrigEnds=0;
@@ -273,18 +278,27 @@ void drvNSLS2_VEM::readThread(void)
     while (1) {
         if (acquiring_ == 0) {
             readingActive_ = 0;
-            unlock();
-            (void)epicsEventWait(acquireStartEvent_);
-            lock();
-            acquiring_ = 1;
-            numTrigEnds = 0;
-            numTrigStarts = 0;
-            nextExpectedEdge = 0;
-            getIntegerParam(P_TriggerMode, &triggerMode);
             getIntegerParam(P_ReadFormat, &readFormat);
+            if (readFormat == QEReadFormatBinary) {
+                // Keep draining the stream until acquisition starts
+                startRequested = (epicsEventTryWait(acquireStartEvent_) == epicsEventWaitOK);
+            } else {
+                unlock();
+                (void)epicsEventWait(acquireStartEvent_);
+                lock();
+                startRequested = 1;
+            }
+            if (startRequested) {
+                acquiring_ = 1;
+                numTrigEnds = 0;
+                numTrigStarts = 0;
+                nextExpectedEdge = 0;
+                getIntegerParam(P_TriggerMode, &triggerMode);
+                getIntegerParam(P_ReadFormat, &readFormat);
 
-            readingActive_ = 1;
-            printf("Read acquiring_ 0\n");
+                readingActive_ = 1;
+                printf("Read acquiring_ 0\n");
+            }
         }
         if (readFormat == QEReadFormatBinary) 
         { 
@@ -311,9 +325,12 @@ void drvNSLS2_VEM::readThread(void)
                         driverName, functionName);
                 }
                 else {
-                    asynPrint(pasynUserSelf, ASYN_TRACE_ERROR, 
-                        "%s::%s: unexpected error reading meter status=%d, nRead=%lu, eomReason=%d\n", 
-                        driverName, functionName, status, (unsigned long)nRead, eomReason);
+                    // Data read while stopped is discarded, so report errors only while acquiring
+                    if (acquiring_) {
+                        asynPrint(pasynUserSelf, ASYN_TRACE_ERROR,
+                            "%s::%s: unexpected error reading meter status=%d, nRead=%lu, eomReason=%d\n",
+                            driverName, functionName, status, (unsigned long)nRead, eomReason);
+                    }
                     // We got an error reading the meter, it is probably offline.  
                     // Wait 1 second before trying again.
                     unlock();
@@ -337,6 +354,7 @@ void drvNSLS2_VEM::readThread(void)
                 
                 case (long long)0xfff40002ffffffffll:
                     // This is a signalling Nan at the end of normal data                  
+                    if (!acquiring_) break;  // Discard data read while stopped
                     for (i=numChannels_; i<4; i++) f64Data[i] = 0.0;
                     //printf(" %d: %.9f, %.9f, %.9f, %.9f\n", loop_Cnt, f64Data[0],f64Data[1], f64Data[2], f64Data[3]);                   
                     //calculation position from quadQM
@@ -366,6 +384,7 @@ void drvNSLS2_VEM::readThread(void)
 
                 case (long long)0xfff40000ffffffffll:
                     // This is a signalling Nan on the rising edge of a trigger
+                    if (!acquiring_) break;
                     numTrigStarts++;
                     if (nextExpectedEdge != 0) {
                         asynPrint(pasynUserSelf, ASYN_TRACE_ERROR, 
@@ -376,6 +395,7 @@ void drvNSLS2_VEM::readThread(void)
                     break;
                 case (long long)0xfff40001ffffffffll:
                     // This is a signalling Nan on the falling edge of a trigger
+                    if (!acquiring_) break;
                     numTrigEnds++;
                     if (triggerMode == QETriggerModeExtBulb) {
                         triggerCallbacks();
@@ -481,8 +501,14 @@ asynStatus drvNSLS2_VEM::setAcquire(epicsInt32 value)
     
 
 
-    // Make sure the input EOS is set
-    status = pasynOctetSyncIO->setInputEos(pasynUserMeter_, "\r\n", 2);
+    // Binary data has no terminator.  The read thread keeps reading a binary stream
+    // while stopped, so its input EOS must stay empty then too.
+    getIntegerParam(P_ReadFormat, &readFormat);
+    if (readFormat == QEReadFormatBinary) {
+        status = pasynOctetSyncIO->setInputEos(pasynUserMeter_, "", 0);
+    } else {
+        status = pasynOctetSyncIO->setInputEos(pasynUserMeter_, "\r\n", 2);
+    }
     if (status) {
         asynPrint(pasynUserSelf, ASYN_TRACE_ERROR,
             "%s::%s: error calling pasynOctetSyncIO->setInputEos, status=%d\n",
@@ -546,10 +572,6 @@ asynStatus drvNSLS2_VEM::setAcquire(epicsInt32 value)
         setAcquireParams();
         status = pasynOctetSyncIO->write(pasynUserMeter_, "ACQ:ON", strlen("ACQ:ON"), 
                             NSLS2_VEM_TIMEOUT, &nwrite);
-        getIntegerParam(P_ReadFormat, &readFormat);
-        if (readFormat == QEReadFormatBinary) {
-            status = pasynOctetSyncIO->setInputEos(pasynUserMeter_, "", 0);
-        }
         // Notify the read thread if acquisition status has started
         epicsEventSignal(acquireStartEvent_);
         // Wait for the read thread to start
